@@ -414,7 +414,7 @@ def main() -> None:
     parser.add_argument(
         "--ranking-profile",
         choices=("standard", *STANDARD_POOL_WEIGHTS),
-        default="standard",
+        default="wide-hybrid-65",
         help="Candidate pools and scoring used at inference",
     )
     args = parser.parse_args()
