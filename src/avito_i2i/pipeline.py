@@ -21,6 +21,12 @@ from avito_i2i.data import (
     scan_history,
 )
 from avito_i2i.features import build_ranking_features, compute_catalog_pool_sizes
+from avito_i2i.hybrid import (
+    STANDARD_POOL_WEIGHTS,
+    combine_pool_scores,
+    expanded_retrieval_config,
+    score_pool,
+)
 from avito_i2i.index import (
     OfflineArtifacts,
     build_offline_artifacts,
@@ -246,6 +252,7 @@ def _predict_chunked(
     mr_sizes_df: pl.DataFrame,
     ml_sizes_df: pl.DataFrame,
     fallback_pool: pl.DataFrame,
+    ranking_profile: str = "standard",
 ) -> pl.DataFrame:
     """Run deterministic chunked candidate generation, feature extraction, and ranking."""
     req_enriched = attach_anchor_metadata(
@@ -258,6 +265,9 @@ def _predict_chunked(
     chunk_size = config.inference_chunk_size
     n_total = req_enriched.height
     sub_parts: list[pl.DataFrame] = []
+    expanded_config = (
+        None if ranking_profile == "standard" else expanded_retrieval_config(config)
+    )
 
     for start in tqdm(range(0, n_total, chunk_size), desc="Predicting chunks"):
         end = min(start + chunk_size, n_total)
@@ -270,7 +280,22 @@ def _predict_chunked(
             catalog_fallback_pool=fallback_pool,
         )
         feats = build_ranking_features(batch, artifacts, mr_sizes_df, ml_sizes_df)
-        scores = ensemble.predict_scores(feats)
+        del batch
+        if expanded_config is None:
+            scores = ensemble.predict_scores(feats)
+        else:
+            standard = feats.select("req_pos", "item_id").with_columns(
+                pl.Series("standard_score", score_pool(ensemble, feats))
+            )
+            del feats
+            expanded = generate_candidates_batch(
+                req_chunk, artifacts, history_lf, expanded_config, fallback_pool
+            )
+            feats = build_ranking_features(expanded, artifacts, mr_sizes_df, ml_sizes_df)
+            del expanded
+            scores = combine_pool_scores(
+                feats, score_pool(ensemble, feats), standard, STANDARD_POOL_WEIGHTS[ranking_profile]
+            )
         _, sub_chunk = select_top_k_predictions(feats, scores, req_chunk, top_k=config.top_k_output)
         sub_parts.append(sub_chunk)
 
@@ -281,6 +306,7 @@ def run_predict(
     config: PipelineConfig,
     only_requests: bool = False,
     reuse_index: bool = True,
+    ranking_profile: str = "standard",
 ) -> dict[str, object]:
     """Generate `answer.csv` (and `answer_extra.csv` if available/requested) with strict constraint checks."""
     t0 = time.perf_counter()
@@ -321,6 +347,7 @@ def run_predict(
             mr_sizes_df=mr_sizes_df,
             ml_sizes_df=ml_sizes_df,
             fallback_pool=fallback_pool,
+            ranking_profile=ranking_profile,
         )
         sub_extra.write_csv(answer_extra_path)
 
@@ -350,6 +377,7 @@ def run_predict(
             mr_sizes_df=mr_sizes_df,
             ml_sizes_df=ml_sizes_df,
             fallback_pool=fallback_pool,
+            ranking_profile=ranking_profile,
         )
         sub_main.write_csv(answer_path)
 
@@ -383,6 +411,12 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=PipelineConfig.output_dir)
     parser.add_argument("--only-requests", action="store_true", help="Predict only requests.parquet -> answer.csv")
     parser.add_argument("--rebuild-index", action="store_true", help="Force rebuilding t=0 offline artifacts")
+    parser.add_argument(
+        "--ranking-profile",
+        choices=("standard", *STANDARD_POOL_WEIGHTS),
+        default="standard",
+        help="Candidate pools and scoring used at inference",
+    )
     args = parser.parse_args()
 
     cfg = PipelineConfig(
@@ -397,13 +431,17 @@ def main() -> None:
     elif args.command == "train":
         run_train(cfg)
     elif args.command == "predict":
-        res = run_predict(cfg, only_requests=args.only_requests, reuse_index=not args.rebuild_index)
+        res = run_predict(
+            cfg, args.only_requests, not args.rebuild_index, ranking_profile=args.ranking_profile
+        )
         print(json.dumps(res, indent=2))
     elif args.command == "run-all":
         val_res = run_validate(cfg)
         print("Validation:", json.dumps(val_res, indent=2))
         run_train(cfg)
-        pred_res = run_predict(cfg, only_requests=args.only_requests, reuse_index=not args.rebuild_index)
+        pred_res = run_predict(
+            cfg, args.only_requests, not args.rebuild_index, ranking_profile=args.ranking_profile
+        )
         print("Prediction:", json.dumps(pred_res, indent=2))
 
 
