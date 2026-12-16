@@ -210,7 +210,7 @@ def generate_candidates_batch(
                 * pl.when(pl.col("location_id") == pl.col("anchor_location")).then(1.3).otherwise(1.0)
             ).alias("uh_score")
         )
-        .sort(["req_pos", "uh_score"], descending=[False, True])
+        .sort(["req_pos", "uh_score", "item_id"], descending=[False, True, False])
         .group_by("req_pos", maintain_order=True)
         .head(config.user_hist_max_items)
         .select(
@@ -250,7 +250,7 @@ def generate_candidates_batch(
             how="inner",
         )
         .filter(pl.col("item_id") != pl.col("anchor_item_id"))
-        .sort(["req_pos", "u_affinity"], descending=[False, True])
+        .sort(["req_pos", "u_affinity", "item_id"], descending=[False, True, False])
         .group_by("req_pos", maintain_order=True)
         .head(config.user_anchor_context_items)
         .select(["req_pos", "item_id", "u_affinity"])
@@ -287,7 +287,7 @@ def generate_candidates_batch(
                 ]
             )
             .rename({"cand_item_id": "item_id"})
-            .sort(["req_pos", "ctx_i2i_sum"], descending=[False, True])
+            .sort(["req_pos", "ctx_i2i_sum", "item_id"], descending=[False, True, False])
             .group_by("req_pos", maintain_order=True)
             .head(80)
         )
@@ -341,7 +341,7 @@ def generate_candidates_batch(
                     pl.lit(1, dtype=pl.Int8).alias("src_two_hop"),
                 ]
             )
-            .sort(["req_pos", "two_hop_score"], descending=[False, True])
+            .sort(["req_pos", "two_hop_score", "item_id"], descending=[False, True, False])
             .group_by("req_pos", maintain_order=True)
             .head(50)
         )
@@ -361,7 +361,7 @@ def generate_candidates_batch(
     src_loc_pop = (
         reqs.select(["req_pos", "anchor_microcat", "anchor_location"])
         .join(
-            artifacts.loc_top_df.sort(["microcat_id", "location_id", "pop_score"], descending=[False, False, True])
+            artifacts.loc_top_df.sort(["microcat_id", "location_id", "pop_score", "item_id"], descending=[False, False, True, False])
             .group_by(["microcat_id", "location_id"], maintain_order=True)
             .head(60),
             left_on=["anchor_microcat", "anchor_location"],
@@ -378,10 +378,30 @@ def generate_candidates_batch(
         )
     )
 
+    src_loc_hot = (
+        reqs.select(["req_pos", "anchor_microcat", "anchor_location"])
+        .join(
+            artifacts.loc_hot_df.sort(["microcat_id", "location_id", "hot_24h_score", "item_id"], descending=[False, False, True, False])
+            .group_by(["microcat_id", "location_id"], maintain_order=True)
+            .head(20),
+            left_on=["anchor_microcat", "anchor_location"],
+            right_on=["microcat_id", "location_id"],
+            how="inner",
+        )
+        .select(
+            [
+                "req_pos",
+                "item_id",
+                pl.col("hot_24h_score").cast(pl.Float32).alias("loc_hot_score"),
+                pl.lit(1, dtype=pl.Int8).alias("src_loc_hot"),
+            ]
+        )
+    )
+
     src_mr_pop = (
         reqs.select(["req_pos", "anchor_microcat", "anchor_region_key"])
         .join(
-            artifacts.mr_top_df.sort(["microcat_id", "region_key", "pop_score"], descending=[False, False, True])
+            artifacts.mr_top_df.sort(["microcat_id", "region_key", "pop_score", "item_id"], descending=[False, False, True, False])
             .group_by(["microcat_id", "region_key"], maintain_order=True)
             .head(40),
             left_on=["anchor_microcat", "anchor_region_key"],
@@ -410,6 +430,7 @@ def generate_candidates_batch(
             _keys(src_ctx_i2i),
             _keys(src_two_hop),
             _keys(src_loc_pop),
+            _keys(src_loc_hot),
             _keys(src_mr_pop),
         ]
     ).unique(subset=["req_pos", "item_id"])
@@ -457,6 +478,7 @@ def generate_candidates_batch(
         .join(src_ctx_i2i, on=["req_pos", "item_id"], how="left")
         .join(src_two_hop, on=["req_pos", "item_id"], how="left")
         .join(src_loc_pop, on=["req_pos", "item_id"], how="left")
+        .join(src_loc_hot, on=["req_pos", "item_id"], how="left")
         .join(src_mr_pop, on=["req_pos", "item_id"], how="left")
         .with_columns(
             [
@@ -475,6 +497,8 @@ def generate_candidates_batch(
                 pl.col("two_hop_hits").fill_null(0),
                 pl.col("src_loc_pop").fill_null(0),
                 pl.col("loc_pop_score").fill_null(0.0),
+                pl.col("src_loc_hot").fill_null(0),
+                pl.col("loc_hot_score").fill_null(0.0),
                 pl.col("src_mr_pop").fill_null(0),
                 pl.col("mr_pop_score").fill_null(0.0),
                 (pl.col("cand_location") == pl.col("anchor_location")).cast(pl.Int8).alias("same_location"),
@@ -493,8 +517,9 @@ def generate_candidates_batch(
                 + 2.0 * pl.col("ctx_i2i_max")
                 + 0.6 * pl.col("ctx_i2i_sum").log1p()
                 + 2.2 * pl.col("two_hop_score")
-                + 0.35 * pl.col("same_location").cast(pl.Float32) * (1.0 - 0.8 * (pl.col("src_loc_pop") == 1).cast(pl.Float32) * (pl.col("src_anchor_i2i") == 0).cast(pl.Float32))
+                + 0.35 * pl.col("same_location").cast(pl.Float32) * (1.0 - 0.8 * ((pl.col("src_loc_pop") == 1) | (pl.col("src_loc_hot") == 1)).cast(pl.Float32) * (pl.col("src_anchor_i2i") == 0).cast(pl.Float32) * (pl.col("src_ctx_i2i") == 0).cast(pl.Float32))
                 + 0.04 * pl.col("loc_pop_score").log1p()
+                + 0.008 * pl.col("loc_hot_score").log1p()
                 + 0.015 * pl.col("mr_pop_score").log1p()
             )
             .cast(pl.Float32)
@@ -559,6 +584,8 @@ def generate_candidates_batch(
                         pl.lit(0, dtype=pl.Int16).alias("two_hop_hits"),
                         pl.lit(0, dtype=pl.Int8).alias("src_loc_pop"),
                         pl.lit(0.0, dtype=pl.Float32).alias("loc_pop_score"),
+                        pl.lit(0, dtype=pl.Int8).alias("src_loc_hot"),
+                        pl.lit(0.0, dtype=pl.Float32).alias("loc_hot_score"),
                         pl.lit(0, dtype=pl.Int8).alias("src_mr_pop"),
                         pl.lit(0.0, dtype=pl.Float32).alias("mr_pop_score"),
                         (pl.col("location_id") == pl.col("anchor_location")).cast(pl.Int8).alias("same_location"),

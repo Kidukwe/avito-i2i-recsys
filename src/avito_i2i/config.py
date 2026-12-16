@@ -31,6 +31,7 @@ class PipelineConfig:
     # Temporal split boundaries (in microseconds relative to dataset cutoff t=0)
     val_cutoff_us: int = -US_PER_DAY
     train_cutoffs_us: tuple[int, ...] = (-2 * US_PER_DAY, -3 * US_PER_DAY)
+    final_train_cutoffs_us: tuple[int, ...] = (-US_PER_DAY, -2 * US_PER_DAY)
     request_window_us: int = 6 * US_PER_HOUR
     target_window_us: int = US_PER_DAY
 
@@ -53,21 +54,29 @@ class PipelineConfig:
     i2i_trans_shrinkage: float = 2.0
 
     # Training sampling & ranker settings
-    max_train_positive_queries_per_cutoff: int = 35_000
-    train_neg_per_query_cap: int = 60
+    max_train_positive_queries_per_cutoff: int = 45_000
+    train_neg_per_query_cap: int = 0  # 0 = keep all unbiased candidates per positive-hit query
     inference_chunk_size: int = 45_000
     top_k_output: int = 10
+    yeti_iterations: int = 520
+    logloss_iterations: int = 650
+    ranker_learning_rate: float = 0.055
+    ensemble_weights: tuple[float, float] = (0.85, 0.15)
 
     catboost_params: dict[str, object] = field(
         default_factory=lambda: {
             "loss_function": "YetiRank",
             "eval_metric": "NDCG:top=10",
-            "iterations": 1600,
-            "learning_rate": 0.06,
-            "depth": 7,
+            "iterations": 900,
+            "learning_rate": 0.07,
+            "depth": 6,
             "l2_leaf_reg": 6.0,
+            "border_count": 128,
+            "one_hot_max_size": 32,
+            "rsm": 0.8,
+            "metric_period": 50,
             "random_seed": 42,
             "thread_count": -1,
-            "verbose": 200,
+            "verbose": 150,
         }
     )

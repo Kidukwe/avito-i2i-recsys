@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -110,6 +112,7 @@ class OfflineArtifacts:
     catalog_df: pl.DataFrame
     item_stats_df: pl.DataFrame
     loc_top_df: pl.DataFrame
+    loc_hot_df: pl.DataFrame
     mr_top_df: pl.DataFrame
     i2i_index: I2ICSRIndex
 
@@ -119,9 +122,10 @@ def build_item_stats_and_pools(
     history_lf: pl.LazyFrame,
     cutoff_us: int,
     geo_top_k: int = 100,
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Compute leak-free multi-window item engagement stats and top geo-category fallback pools."""
     t0 = time.perf_counter()
+    t_6h = cutoff_us - 6 * US_PER_HOUR
     t_24h = cutoff_us - US_PER_DAY
     t_72h = cutoff_us - 3 * US_PER_DAY
     t_7d = cutoff_us - 7 * US_PER_DAY
@@ -151,6 +155,7 @@ def build_item_stats_and_pools(
                     .otherwise(6.0)
                     * ((pl.col("event_time_offset_us") - cutoff_us).cast(pl.Float64) / tau_us).exp()
                 ).alias("decayed_w"),
+                (pl.col("event_time_offset_us") >= t_6h).alias("is_6h"),
                 (pl.col("event_time_offset_us") >= t_24h).alias("is_24h"),
                 (pl.col("event_time_offset_us") >= t_72h).alias("is_72h"),
                 (pl.col("event_time_offset_us") >= t_7d).alias("is_7d"),
@@ -166,9 +171,13 @@ def build_item_stats_and_pools(
                 (pl.col("event_type") == "favorite").sum().cast(pl.Int32).alias("item_favs_28d"),
                 (pl.col("event_type") == "first_text_message").sum().cast(pl.Int32).alias("item_msgs_28d"),
                 pl.col("user_id").n_unique().cast(pl.Int32).alias("item_users_28d"),
+                ((pl.col("event_type") == "view") & pl.col("is_6h")).sum().cast(pl.Int32).alias("item_views_6h"),
+                ((pl.col("event_type") == "favorite") & pl.col("is_6h")).sum().cast(pl.Int32).alias("item_favs_6h"),
+                ((pl.col("event_type") == "first_text_message") & pl.col("is_6h")).sum().cast(pl.Int32).alias("item_msgs_6h"),
                 ((pl.col("event_type") == "view") & pl.col("is_24h")).sum().cast(pl.Int32).alias("item_views_24h"),
                 ((pl.col("event_type") == "favorite") & pl.col("is_24h")).sum().cast(pl.Int32).alias("item_favs_24h"),
                 ((pl.col("event_type") == "first_text_message") & pl.col("is_24h")).sum().cast(pl.Int32).alias("item_msgs_24h"),
+                pl.col("user_id").filter(pl.col("is_24h")).n_unique().cast(pl.Int32).alias("item_users_24h"),
                 ((pl.col("event_type") == "view") & pl.col("is_72h")).sum().cast(pl.Int32).alias("item_views_72h"),
                 ((pl.col("event_type") == "first_text_message") & pl.col("is_72h")).sum().cast(pl.Int32).alias("item_msgs_72h"),
                 ((pl.col("event_type") == "view") & pl.col("is_7d")).sum().cast(pl.Int32).alias("item_views_7d"),
@@ -187,6 +196,9 @@ def build_item_stats_and_pools(
                 (
                     (pl.col("item_views_24h") + 1.0) / ((pl.col("item_views_7d").cast(pl.Float32) / 7.0) + 1.0)
                 ).cast(pl.Float32).alias("item_trend_24h_vs_7d"),
+                (
+                    (pl.col("item_views_6h") + 0.5) / ((pl.col("item_views_24h").cast(pl.Float32) / 4.0) + 0.5)
+                ).cast(pl.Float32).alias("item_trend_6h_vs_24h"),
             ]
         )
         .collect()
@@ -194,12 +206,18 @@ def build_item_stats_and_pools(
 
     # Geo-category popularity score blends recent decayed engagement with message conversion quality.
     scored_items = item_agg.with_columns(
-        (
-            pl.col("item_decayed_score")
-            * (1.0 + 3.0 * pl.col("item_msg_rate_7d"))
-            + 2.0 * pl.col("item_msgs_24h").cast(pl.Float32)
-        ).alias("pop_score"),
-        pl.col("region_id").fill_null(NULL_REGION_SENTINEL).cast(pl.Int64).alias("region_key"),
+        [
+            (
+                pl.col("item_decayed_score")
+                * (1.0 + 3.0 * pl.col("item_msg_rate_7d"))
+                + 2.0 * pl.col("item_msgs_24h").cast(pl.Float32)
+            ).alias("pop_score"),
+            (
+                (pl.col("item_views_24h").cast(pl.Float32) + 3.0 * pl.col("item_favs_24h").cast(pl.Float32) + 6.0 * pl.col("item_msgs_24h").cast(pl.Float32))
+                * (1.0 + 0.5 * pl.col("item_views_6h").cast(pl.Float32).log1p())
+            ).alias("hot_24h_score"),
+            pl.col("region_id").fill_null(NULL_REGION_SENTINEL).cast(pl.Int64).alias("region_key"),
+        ]
     )
 
     loc_top_df = (
@@ -207,6 +225,14 @@ def build_item_stats_and_pools(
         .group_by(["microcat_id", "location_id"], maintain_order=True)
         .head(geo_top_k)
         .select(["microcat_id", "location_id", "item_id", "pop_score"])
+    )
+
+    loc_hot_df = (
+        scored_items.filter(pl.col("item_views_24h") > 0)
+        .sort(["microcat_id", "location_id", "hot_24h_score", "item_id"], descending=[False, False, True, False])
+        .group_by(["microcat_id", "location_id"], maintain_order=True)
+        .head(30)
+        .select(["microcat_id", "location_id", "item_id", "hot_24h_score"])
     )
 
     mr_top_df = (
@@ -223,7 +249,7 @@ def build_item_stats_and_pools(
         item_stats_df.height,
         time.perf_counter() - t0,
     )
-    return item_stats_df, loc_top_df, mr_top_df
+    return item_stats_df, loc_top_df, loc_hot_df, mr_top_df
 
 
 def _extract_top_k_from_chunk(
@@ -386,13 +412,14 @@ def build_i2i_index(
         )
         .filter(pl.col("item_user_deg") >= 2)
         .select(["microcat_id", "region_key", "location_id", "user_id", "item_id", "w_all_iuf", "w_int_iuf"])
+        .sort(["microcat_id", "region_key", "user_id", "item_id"])
         .collect()
     )
 
     logger.info("Collapsed UI pairs for i2i graph: %d edges in %.2fs", ui_df.height, time.perf_counter() - t0)
 
     # Process each microcategory independently using compact local indices.
-    partitions = ui_df.partition_by("microcat_id", maintain_order=False)
+    partitions = ui_df.partition_by("microcat_id", maintain_order=True)
     del ui_df
 
     all_item_ids: list[np.ndarray] = []
@@ -536,7 +563,7 @@ def build_offline_artifacts(
     config: PipelineConfig,
 ) -> OfflineArtifacts:
     """Build all leak-free offline artifacts strictly from history < cutoff_us."""
-    item_stats_df, loc_top_df, mr_top_df = build_item_stats_and_pools(
+    item_stats_df, loc_top_df, loc_hot_df, mr_top_df = build_item_stats_and_pools(
         catalog_df=catalog_df,
         history_lf=history_lf,
         cutoff_us=cutoff_us,
@@ -553,6 +580,43 @@ def build_offline_artifacts(
         catalog_df=catalog_df,
         item_stats_df=item_stats_df,
         loc_top_df=loc_top_df,
+        loc_hot_df=loc_hot_df,
         mr_top_df=mr_top_df,
+        i2i_index=i2i_index,
+    )
+
+
+def save_offline_artifacts(artifacts: OfflineArtifacts, directory: Path) -> None:
+    """Persist precomputed offline index & stats for fast, reproducible inference."""
+    directory.mkdir(parents=True, exist_ok=True)
+    artifacts.item_stats_df.write_parquet(directory / "item_stats.parquet")
+    artifacts.loc_top_df.write_parquet(directory / "loc_top.parquet")
+    artifacts.loc_hot_df.write_parquet(directory / "loc_hot.parquet")
+    artifacts.mr_top_df.write_parquet(directory / "mr_top.parquet")
+    np.save(directory / "i2i_item_ids.npy", artifacts.i2i_index.item_ids)
+    np.save(directory / "i2i_indptr.npy", artifacts.i2i_index.indptr)
+    np.save(directory / "i2i_nbr_ids.npy", artifacts.i2i_index.nbr_ids)
+    np.save(directory / "i2i_sim_cos.npy", artifacts.i2i_index.sim_cos)
+    np.save(directory / "i2i_sim_trans.npy", artifacts.i2i_index.sim_trans)
+    (directory / "meta.json").write_text(json.dumps({"cutoff_us": artifacts.cutoff_us}))
+
+
+def load_offline_artifacts(directory: Path, catalog_df: pl.DataFrame) -> OfflineArtifacts:
+    """Load precomputed offline index & stats from disk."""
+    meta = json.loads((directory / "meta.json").read_text())
+    i2i_index = I2ICSRIndex(
+        item_ids=np.load(directory / "i2i_item_ids.npy"),
+        indptr=np.load(directory / "i2i_indptr.npy"),
+        nbr_ids=np.load(directory / "i2i_nbr_ids.npy"),
+        sim_cos=np.load(directory / "i2i_sim_cos.npy"),
+        sim_trans=np.load(directory / "i2i_sim_trans.npy"),
+    )
+    return OfflineArtifacts(
+        cutoff_us=int(meta["cutoff_us"]),
+        catalog_df=catalog_df,
+        item_stats_df=pl.read_parquet(directory / "item_stats.parquet"),
+        loc_top_df=pl.read_parquet(directory / "loc_top.parquet"),
+        loc_hot_df=pl.read_parquet(directory / "loc_hot.parquet"),
+        mr_top_df=pl.read_parquet(directory / "mr_top.parquet"),
         i2i_index=i2i_index,
     )
