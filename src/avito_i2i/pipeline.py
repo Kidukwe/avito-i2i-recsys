@@ -307,6 +307,7 @@ def run_predict(
     only_requests: bool = False,
     reuse_index: bool = True,
     ranking_profile: str = "standard",
+    extra_ranking_profile: str | None = None,
 ) -> dict[str, object]:
     """Generate `answer.csv` (and `answer_extra.csv` if available/requested) with strict constraint checks."""
     t0 = time.perf_counter()
@@ -338,6 +339,7 @@ def run_predict(
 
     if not only_requests and req_extra_path.exists():
         req_extra_df = load_requests(req_extra_path)
+        extra_profile = extra_ranking_profile or ranking_profile
         sub_extra = _predict_chunked(
             requests_df=req_extra_df,
             artifacts=artifacts,
@@ -347,14 +349,35 @@ def run_predict(
             mr_sizes_df=mr_sizes_df,
             ml_sizes_df=ml_sizes_df,
             fallback_pool=fallback_pool,
-            ranking_profile=ranking_profile,
+            ranking_profile=extra_profile,
         )
-        sub_extra.write_csv(answer_extra_path)
 
-        # Slice requests.parquet predictions directly from sub_extra in exact requests_df order
-        sub_main = requests_df.select("request_id").join(sub_extra, on="request_id", how="left").with_columns(
-            pl.col("item_ids").fill_null("")
-        )
+        if extra_profile == ranking_profile:
+            sub_main = requests_df.select("request_id").join(
+                sub_extra, on="request_id", how="left", maintain_order="left"
+            ).with_columns(pl.col("item_ids").fill_null(""))
+        else:
+            sub_main = _predict_chunked(
+                requests_df=requests_df,
+                artifacts=artifacts,
+                history_lf=history_lf,
+                ensemble=ensemble,
+                config=config,
+                mr_sizes_df=mr_sizes_df,
+                ml_sizes_df=ml_sizes_df,
+                fallback_pool=fallback_pool,
+                ranking_profile=ranking_profile,
+            )
+            # Use exactly the submitted recommendations wherever the request sets overlap.
+            sub_extra = sub_extra.join(
+                sub_main.rename({"item_ids": "main_item_ids"}),
+                on="request_id",
+                how="left",
+                maintain_order="left",
+                validate="1:1",
+            ).select("request_id", pl.coalesce("main_item_ids", "item_ids").alias("item_ids"))
+
+        sub_extra.write_csv(answer_extra_path)
         sub_main.write_csv(answer_path)
 
         extra_users = req_extra_df.select("user_id").unique().lazy()
@@ -417,6 +440,12 @@ def main() -> None:
         default="wide-hybrid-65",
         help="Candidate pools and scoring used at inference",
     )
+    parser.add_argument(
+        "--extra-ranking-profile",
+        choices=("standard", *STANDARD_POOL_WEIGHTS),
+        default="standard",
+        help="Ranking profile for requests found only in requests_extra.parquet",
+    )
     args = parser.parse_args()
 
     cfg = PipelineConfig(
@@ -432,7 +461,11 @@ def main() -> None:
         run_train(cfg)
     elif args.command == "predict":
         res = run_predict(
-            cfg, args.only_requests, not args.rebuild_index, ranking_profile=args.ranking_profile
+            cfg,
+            args.only_requests,
+            not args.rebuild_index,
+            ranking_profile=args.ranking_profile,
+            extra_ranking_profile=args.extra_ranking_profile,
         )
         print(json.dumps(res, indent=2))
     elif args.command == "run-all":
@@ -440,7 +473,11 @@ def main() -> None:
         print("Validation:", json.dumps(val_res, indent=2))
         run_train(cfg)
         pred_res = run_predict(
-            cfg, args.only_requests, not args.rebuild_index, ranking_profile=args.ranking_profile
+            cfg,
+            args.only_requests,
+            not args.rebuild_index,
+            ranking_profile=args.ranking_profile,
+            extra_ranking_profile=args.extra_ranking_profile,
         )
         print("Prediction:", json.dumps(pred_res, indent=2))
 

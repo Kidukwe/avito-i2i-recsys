@@ -1,5 +1,6 @@
 """End-to-end reproducibility, serialization, and output format tests."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -113,3 +114,10 @@ def test_end_to_end_train_predict_is_reproducible_and_valid(tmp_path: Path) -> N
     rec_tokens = ans1.strip().splitlines()[1].split(",")[1].split()
     assert set(rec_tokens).issubset({"3", "4", "5", "6"})
     assert len(rec_tokens) == len(set(rec_tokens))
+
+    mixed = replace(cfg2, output_dir=tmp_path / "mixed")
+    run_predict(mixed, ranking_profile="wide-hybrid-65", extra_ranking_profile="standard")
+    standard_extra = dict(pl.read_csv(out1 / "answer_extra.csv").iter_rows())
+    mixed_main = dict(pl.read_csv(mixed.output_dir / "answer.csv").iter_rows())
+    mixed_extra = dict(pl.read_csv(mixed.output_dir / "answer_extra.csv").iter_rows())
+    assert mixed_extra == {**standard_extra, **mixed_main}
