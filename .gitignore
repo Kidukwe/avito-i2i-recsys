@@ -12,6 +12,7 @@ venv/
 data/
 artifacts/
 outputs/
+catboost_info/
 *.parquet
 *.zip
 *.csv
