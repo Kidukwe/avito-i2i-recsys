@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avito-i2i-recsys"
+version = "0.1.0"
+description = "Production-oriented two-stage i2i recommendation system for Avito DS Bootcamp"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "catboost>=1.2",
+    "numpy>=2.0",
+    "polars>=1.0",
+    "pyarrow>=18.0",
+    "scikit-learn>=1.5",
+    "scipy>=1.14",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

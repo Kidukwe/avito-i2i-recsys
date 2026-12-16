@@ -1,0 +1,27 @@
+# Python / virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data, artifacts, and submissions
+data/
+artifacts/
+outputs/
+*.parquet
+*.zip
+*.csv
+*.pkl
+*.joblib
+*.lgb
+*.cbm
+
+# Jupyter / OS / IDE
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/
