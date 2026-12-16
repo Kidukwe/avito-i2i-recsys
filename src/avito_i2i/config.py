@@ -35,17 +35,19 @@ class PipelineConfig:
     target_window_us: int = US_PER_DAY
 
     # Stage 1 candidate generation budgets
-    max_candidates: int = 100
-    i2i_top_k: int = 100
-    user_hist_max_items: int = 40
-    user_anchor_context_items: int = 8
-    user_context_i2i_per_item: int = 25
-    two_hop_seed_items: int = 8
-    two_hop_per_seed: int = 20
+    max_candidates: int = 120
+    i2i_top_k: int = 140
+    user_hist_max_items: int = 60
+    user_anchor_context_items: int = 12
+    user_context_i2i_per_item: int = 35
+    two_hop_seed_items: int = 10
+    two_hop_per_seed: int = 25
     geo_pop_top_k: int = 100
 
     # Sparse i2i graph parameters
-    i2i_recency_halflife_days: float = 7.0
+    i2i_recency_halflife_days: float = 4.0
+    i2i_iuf_power: float = 0.70
+    i2i_same_loc_bonus: float = 0.25
     i2i_max_user_items_in_mr: int = 400
     i2i_cosine_shrinkage: float = 3.0
     i2i_trans_shrinkage: float = 2.0
