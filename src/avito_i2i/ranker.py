@@ -246,6 +246,7 @@ def select_top_k_predictions(
         features_df.select(["request_id", "item_id"])
         .with_columns(pl.Series("score", scores))
         .sort(["request_id", "score", "item_id"], descending=[False, True, False])
+        .unique(subset=["request_id", "item_id"], keep="first", maintain_order=True)
         .group_by("request_id", maintain_order=True)
         .head(top_k)
     )

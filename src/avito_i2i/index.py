@@ -140,10 +140,18 @@ def build_item_stats_and_pools(
         ]
     )
 
-    # Compute decayed score + multi-window engagement strictly before cutoff_us
+    # Compute decayed score + multi-window engagement strictly before cutoff_us.
+    # Project only needed history columns so catalog's current microcat/location/region take precedence.
     item_agg = (
         history_lf.filter(pl.col("event_time_offset_us") < cutoff_us)
-        .with_columns(pl.col("item_id").cast(pl.Int32))
+        .select(
+            [
+                pl.col("user_id").cast(pl.Int32),
+                pl.col("item_id").cast(pl.Int32),
+                pl.col("event_type"),
+                pl.col("event_time_offset_us"),
+            ]
+        )
         .join(cat_keys, on="item_id", how="inner")
         .with_columns(
             [
@@ -364,7 +372,14 @@ def build_i2i_index(
     iuf_pow = float(config.i2i_iuf_power)
     ui_df = (
         history_lf.filter(pl.col("event_time_offset_us") < cutoff_us)
-        .with_columns(pl.col("item_id").cast(pl.Int32))
+        .select(
+            [
+                pl.col("user_id").cast(pl.Int32),
+                pl.col("item_id").cast(pl.Int32),
+                pl.col("event_type"),
+                pl.col("event_time_offset_us"),
+            ]
+        )
         .join(cat_keys, on="item_id", how="inner")
         .group_by(["microcat_id", "region_key", "location_id", "user_id", "item_id"])
         .agg(

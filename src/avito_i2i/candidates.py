@@ -105,7 +105,7 @@ def _extract_user_scoped_history(
 
     user_items_df = (
         user_hist_df.lazy()
-        .with_columns(pl.col("item_id").cast(pl.Int32))
+        .select(["user_id", "item_id", "event_type", "event_time_offset_us"])
         .join(cat_meta, on="item_id", how="inner")
         .join(req_mr, on=["user_id", "microcat_id", "region_key"], how="inner")
         .group_by(["user_id", "item_id", "microcat_id", "location_id", "region_key"])

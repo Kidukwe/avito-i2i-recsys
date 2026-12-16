@@ -15,6 +15,7 @@ outputs/
 *.parquet
 *.zip
 *.csv
+!answer_extra.csv
 *.pkl
 *.joblib
 *.lgb

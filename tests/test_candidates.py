@@ -88,3 +88,42 @@ def test_i2i_index_and_candidate_generation_respects_all_constraints() -> None:
     assert row3["src_anchor_i2i"].item() == 1
     assert row3["anchor_cos"].item() > 0.0
     assert row3["anchor_trans"].item() > 0.0
+
+
+def test_edited_listing_location_in_history_does_not_duplicate_candidates() -> None:
+    """When a seller edits an item's location_id in history, catalog's snapshot must win cleanly."""
+    catalog = pl.DataFrame(
+        {
+            "item_id": [1, 2],
+            "microcat_id": [10, 10],
+            "location_id": [101, 102],
+            "region_id": [50, 50],
+        }
+    )
+    history = pl.DataFrame(
+        {
+            "user_id": [7, 7, 7],
+            "item_id": [1, 2, 2],
+            "event_type": ["view", "view", "view"],
+            "event_time_offset_us": [-3 * US_PER_HOUR, -2 * US_PER_HOUR, -1 * US_PER_HOUR],
+            "microcat_id": [10, 10, 10],
+            "location_id": [101, 999, 102],  # seller edited item 2's location from 999 -> 102
+            "region_id": [50, 50, 50],
+        }
+    ).lazy()
+    cfg = PipelineConfig(max_candidates=20, i2i_top_k=20)
+    artifacts = build_offline_artifacts(catalog, history, cutoff_us=0, config=cfg)
+    requests = pl.DataFrame(
+        {
+            "request_id": ["r_7_1"],
+            "user_id": [7],
+            "anchor_item_id": [1],
+            "anchor_view_offset_us": [-3 * US_PER_HOUR],
+            "anchor_microcat": [10],
+            "anchor_location": [101],
+            "anchor_region": [50],
+        }
+    )
+    batch = generate_candidates_batch(requests, artifacts, history, cfg)
+    assert batch.user_items_df.filter(pl.col("item_id") == 2).height == 1
+    assert batch.candidates_df.filter(pl.col("item_id") == 2).height == 1
